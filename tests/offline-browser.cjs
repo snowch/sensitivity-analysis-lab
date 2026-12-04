@@ -95,7 +95,7 @@ async function coldCourse() {
   try {
     let p = await open();
     await p.goto(base);
-    for (const width of [320, 390, 820, 1440])
+    for (const width of [320, 360, 390, 820, 1440])
       for (const theme of ["light", "dark"]) {
         await p.setViewportSize({ width, height: 950 });
         if ((await p.locator("html").getAttribute("data-theme")) !== theme)
@@ -107,7 +107,19 @@ async function coldCourse() {
           false,
           "No horizontal page overflow",
         );
-        await p.locator("#app-status-open").click();
+        const offline = p.locator("#app-status-open");
+        await expect(offline.locator("[data-badge='neutral']")).toBeVisible();
+        await expect(offline.locator(".lab-header-label")).toHaveText("Offline");
+        await expect(offline).toHaveAccessibleName("App status and offline access");
+        const geometry = await offline.evaluate(n => {
+          const b = n.getBoundingClientRect(), c = n.querySelector(".lab-header-label");
+          const css = getComputedStyle(n.querySelector("[data-badge='neutral']"));
+          return [b.width >= 48 && b.height >= 48 && b.x >= 0 && b.right <= innerWidth,
+            c.getClientRects().length, css.width, css.height, css.right, css.bottom, css.borderTopWidth];
+        });
+        assert.deepEqual(geometry, [true, 1, "15px", "15px", "-5px", "-3px", "2px"]);
+        await offline.focus();
+        await p.keyboard.press("Enter");
         await expect(p.locator("#app-status-dialog")).toBeVisible();
         await fs.mkdir(".artifacts", { recursive: true });
         await p.screenshot({
@@ -286,6 +298,8 @@ async function updates() {
     slow = true,
     slowStarted = false,
     releaseSlow,
+    failWorker = true,
+    corruptSave = false,
     failUpdate = false,
     outage = false;
   for (const version of ["a", "b"]) {
@@ -326,11 +340,21 @@ async function updates() {
       },
       async (req, res) => {
         const name = relative(new URL(req.url, "http://local"));
+        if (failWorker && name === "sw.js") {
+          res.writeHead(503).end("Actual offline worker registration failure");
+          return true;
+        }
         if (outage) {
           res.writeHead(503).end("Fixture server disconnected");
           return true;
         }
         if (!name.endsWith("assets/transfer-fixture.txt")) return false;
+        if (corruptSave && name.includes(releases.a.id)) {
+          const original = await fs.readFile(path.join(roots.a, "assets/transfer-fixture.txt"));
+          res.writeHead(200, { "Content-Length": original.length });
+          res.end(Buffer.alloc(original.length, 120));
+          return true;
+        }
         if (failUpdate && name.includes(releases.b.id)) {
           res.writeHead(503).end("Temporary fixture failure");
           return true;
@@ -360,10 +384,24 @@ async function updates() {
       .locator("#output")
       .evaluate((n) => (n.textContent = "first genuine fixture state"));
     await p.locator("#notes").evaluate((n) => (n.open = true));
+    const badge = (state) => p.locator(`#app-status-open [data-badge="${state}"]`);
+    const announcement = p.locator("#offline-header-status");
+    await fs.mkdir("test-results", { recursive: true });
+    await expect(badge("unavailable")).toBeVisible({ timeout: 30000 });
+    await expect(announcement).toHaveText(/unavailable or needs repair/);
+    await p.screenshot({ path: "test-results/compact-offline-unavailable.png" });
+    failWorker = false;
     await p.locator("#app-status-open").click();
     await expect(p.locator("#download-update")).toBeVisible({ timeout: 30000 });
+    await expect(badge("neutral")).toBeVisible();
     await p.locator("#download-update").click();
     await expect.poll(() => slowStarted).toBe(true);
+    await expect(badge("busy")).toBeVisible();
+    await expect(announcement).toHaveText(/Preparing or checking/);
+    assert.equal(await badge("busy").locator("svg").evaluate(n => getComputedStyle(n).animationName), "lab-status-spin");
+    await p.emulateMedia({ reducedMotion: "reduce" });
+    assert.equal(await badge("busy").locator("svg").evaluate(n => getComputedStyle(n).animationName), "none");
+    await p.screenshot({ path: "test-results/compact-offline-busy.png" });
     await p.locator("#cancel-download").click();
     await expect(p.locator("#cancel-download")).toBeHidden({ timeout: 30000 });
     await expect(p.locator("#offline-status")).not.toContainText(
@@ -372,12 +410,16 @@ async function updates() {
     slow = false;
     releaseSlow();
     await expect(p.locator("#download-update")).toBeEnabled();
+    await expect(badge("neutral")).toBeVisible();
     await p.locator("#download-update").click();
     await expect(p.locator("#offline-status")).toContainText(
       "Downloaded and ready to use offline",
       { timeout: 30000 },
     );
     await p.keyboard.press("Escape");
+    await expect(badge("saved")).toBeVisible();
+    await expect(announcement).toHaveText(/Verified offline copy ready/);
+    await p.screenshot({ path: "test-results/compact-offline-ready.png" });
     const q = await context.newPage();
     await q.goto(base + "#two");
     await q.locator("#source").fill("Second window note");
@@ -391,6 +433,7 @@ async function updates() {
       { timeout: 30000 },
     );
     await expect(p.locator("#app-status-open [data-badge='update']")).toBeVisible();
+    await expect(badge("saved")).toBeVisible();
     await p.locator("#download-update").click();
     await expect(p.locator("#app-status-error")).not.toBeEmpty({
       timeout: 30000,
@@ -398,6 +441,9 @@ async function updates() {
     await expect(p.locator("#restart-update")).toBeHidden();
     outage = true;
     await context.setOffline(true);
+    await expect(badge("paused")).toBeVisible({ timeout: 30000 });
+    await expect(announcement).toHaveText(/Offline download paused/);
+    await p.screenshot({ path: "test-results/compact-offline-paused.png" });
     await saveAndReload(q);
     await expect(q.locator("body")).toHaveAttribute("data-version", "a");
     await expect(q.locator("#source")).toHaveValue("Second window note");
@@ -441,6 +487,26 @@ async function updates() {
     await context.setOffline(true);
     await p.reload();
     await expect(p.locator("body")).toHaveAttribute("data-version", "b");
+    phase = "a";
+    corruptSave = true;
+    const fresh = await browser.newContext();
+    try {
+      const f = await fresh.newPage();
+      await f.goto(base + "#mismatch");
+      await f.locator("#app-status-open").click();
+      await expect(f.locator("#download-update")).toBeEnabled({ timeout: 30000 });
+      await f.locator("#download-update").click();
+      await expect(f.locator("#app-status-error")).toContainText(/match the release/, { timeout: 30000 });
+      await expect(f.locator("#app-status-open [data-badge='unavailable']")).toBeVisible({ timeout: 30000 });
+      await f.screenshot({ path: "test-results/compact-offline-hash-mismatch.png" });
+      corruptSave = false;
+      await expect(f.locator("#download-update")).toBeEnabled();
+      await f.locator("#download-update").click();
+      await expect(f.locator("#app-status-open [data-badge='saved']")).toBeVisible({ timeout: 30000 });
+      console.log("PASS first-save real hash mismatch unavailable and verified retry");
+    } finally {
+      await fresh.close();
+    }
     console.log(
       "PASS cancelled/resumed verified save, failed update preserves usable previous copy, actual two-release worker protocol; active-experiment and storage veto; atomic all-window restart; independent notes, results and disclosures restored; updated release opens offline.",
     );
